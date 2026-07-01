@@ -25,6 +25,7 @@ import (
 
 	"github.com/block/cachew/internal/cache"
 	"github.com/block/cachew/internal/config"
+	"github.com/block/cachew/internal/gcsclient"
 	"github.com/block/cachew/internal/gitclone"
 	"github.com/block/cachew/internal/githubapp"
 	"github.com/block/cachew/internal/jobscheduler"
@@ -116,11 +117,8 @@ func main() {
 	reaper.Start(ctx)
 
 	// Start initialising
-	tokenManagerProvider := githubapp.NewTokenManagerProvider(globalConfig.GithubAppConfigs, logger)
-	gitManagerProvider := gitclone.NewManagerProvider(ctx, globalConfig.GitCloneConfig, func() (gitclone.CredentialProvider, error) {
-		return tokenManagerProvider()
-	})
-	s3ClientProvider := s3client.NewClientProvider(ctx, globalConfig.S3Config)
+	tokenManagerProvider, gitManagerProvider, s3ClientProvider, gcsClientProvider := newProviders(ctx, globalConfig, logger)
+	defer closeGCSClient(ctx, logger, gcsClientProvider)
 
 	// The scheduler gets its own context so workers keep running during
 	// graceful shutdown while in-flight HTTP handlers drain. We cancel it
@@ -128,7 +126,13 @@ func main() {
 	schedulerCtx, cancelScheduler := context.WithCancel(context.WithoutCancel(ctx))
 	schedulerProvider := jobscheduler.NewProvider(schedulerCtx, globalConfig.SchedulerConfig)
 
-	cr, mr, sr := newRegistries(schedulerProvider, gitManagerProvider, tokenManagerProvider, s3ClientProvider)
+	cr, mr, sr := newRegistries(
+		schedulerProvider,
+		gitManagerProvider,
+		tokenManagerProvider,
+		s3ClientProvider,
+		gcsClientProvider,
+	)
 
 	// Commands
 	switch { //nolint:gocritic
@@ -187,6 +191,25 @@ func main() {
 
 	cancelScheduler()
 	drainScheduler(ctx, logger, schedulerProvider)
+}
+
+func newProviders(
+	ctx context.Context,
+	config GlobalConfig,
+	logger *slog.Logger,
+) (githubapp.TokenManagerProvider, gitclone.ManagerProvider, s3client.ClientProvider, *gcsclient.ClientProvider) {
+	tokenManagerProvider := githubapp.NewTokenManagerProvider(config.GithubAppConfigs, logger)
+	gitManagerProvider := gitclone.NewManagerProvider(ctx, config.GitCloneConfig, func() (gitclone.CredentialProvider, error) {
+		return tokenManagerProvider()
+	})
+	return tokenManagerProvider, gitManagerProvider,
+		s3client.NewClientProvider(ctx, config.S3Config), gcsclient.NewClientProvider(ctx)
+}
+
+func closeGCSClient(ctx context.Context, logger *slog.Logger, provider *gcsclient.ClientProvider) {
+	if err := provider.Close(); err != nil {
+		logger.ErrorContext(ctx, "Failed to close GCS client", "error", err)
+	}
 }
 
 // gracefulShutdown fails readiness, waits readinessDelay for load balancers
@@ -248,6 +271,7 @@ func newRegistries(
 	cloneManagerProvider gitclone.ManagerProvider,
 	tokenManagerProvider githubapp.TokenManagerProvider,
 	s3ClientProvider s3client.ClientProvider,
+	gcsClientProvider *gcsclient.ClientProvider,
 ) (
 	*cache.Registry,
 	*metadatadb.Registry,
@@ -257,10 +281,12 @@ func newRegistries(
 	cache.RegisterMemory(cr)
 	cache.RegisterDisk(cr)
 	cache.RegisterS3(cr, s3ClientProvider)
+	cache.RegisterGCS(cr, gcsClientProvider)
 
 	mr := metadatadb.NewRegistry()
 	metadatadb.RegisterMemory(mr)
 	metadatadb.RegisterS3(mr, s3ClientProvider)
+	metadatadb.RegisterGCS(mr, gcsClientProvider)
 
 	sr := strategy.NewRegistry()
 	strategy.RegisterAPIV1(sr)

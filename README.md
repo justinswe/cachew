@@ -135,11 +135,46 @@ S3-compatible object storage (AWS S3, MinIO, etc.).
 
 ```hcl
 s3 {
-  bucket   = "my-cache-bucket"
   endpoint = "s3.amazonaws.com"
   region   = "us-east-1"
 }
+
+cache s3 {
+  bucket                  = "my-cache-bucket"
+  max-ttl                 = "1h"
+  upload-concurrency      = 4
+  upload-part-size-mb     = 16
+  download-concurrency    = 8
+  download-part-size-mb   = 32
+}
+
+metadata s3 {
+  bucket = "my-cache-bucket"
+}
 ```
+
+### Google Cloud Storage
+
+Google Cloud Storage uses the native gRPC API and Application Default Credentials. Configure credentials through
+workload identity, an attached service account, or `GOOGLE_APPLICATION_CREDENTIALS`.
+
+```hcl
+cache gcs {
+  bucket                   = "my-cache-bucket"
+  max-ttl                  = "1h"
+  upload-chunk-size-mb     = 16
+  download-concurrency     = 8
+  download-part-size-mb    = 32
+}
+
+metadata gcs {
+  bucket = "my-cache-bucket"
+}
+```
+
+The GCS identity needs `storage.buckets.get`, `storage.objects.get`, `storage.objects.create`, and
+`storage.objects.delete`. Object versioning is not required. GCS parallel uploads are intentionally disabled because
+the upstream Go API is experimental; downloads still use parallel, generation-pinned range requests.
 
 ## Authorization (OPA)
 
